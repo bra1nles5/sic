@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Postproc + transcription in a single command.
+
+Usage:
+  transcribe                         # latest recording from ~/Documents/sic/
+  transcribe <dir>                   # sic recording directory
+  transcribe <file.wav>              # specific wav file
+  transcribe --lang en               # language: ru, en, auto (default ru)
+  transcribe --timestamps            # generate .srt (default .txt only)
+  transcribe -v                      # verbose
+"""
+from __future__ import annotations
+
+import argparse
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from sic_filters import FILTERS
+
+SIC_HOME = Path.home() / ".sic"
+WHISPER_BIN = SIC_HOME / "whisper-cli"
+WHISPER_MODEL = SIC_HOME / "models" / "ggml-large-v3.bin"
+DEFAULT_BASE = Path.home() / "Documents" / "sic"
+
+
+def latest_recording(base: Path) -> Path | None:
+    if not base.is_dir():
+        return None
+    dirs = [d for d in base.iterdir() if d.is_dir()]
+    return max(dirs, key=lambda d: d.stat().st_mtime) if dirs else None
+
+
+def find_sources(rec_dir: Path) -> list[tuple[Path, str]]:
+    mixed = rec_dir / "mixed.wav"
+    if mixed.is_file():
+        return [(mixed, "voice.wav")]
+    mic = rec_dir / "mic.wav"
+    if mic.is_file():
+        return [(mic, "voice.wav")]
+    mics = sorted(rec_dir.glob("mic_*.wav"))
+    if mics:
+        return [(p, f"voice_{p.stem.split('_', 1)[1]}.wav") for p in mics]
+    return []
+
+
+def run_postproc(src: Path, dst: Path, verbose: bool) -> None:
+    cmd = ["ffmpeg", "-y"]
+    if not verbose:
+        cmd += ["-loglevel", "error"]
+    cmd += ["-i", str(src), "-af", FILTERS, "-ar", "16000", "-ac", "1", str(dst)]
+    subprocess.run(cmd, check=True)
+
+
+def run_whisper(src: Path, lang: str, timestamps: bool, verbose: bool) -> None:
+    cmd = [
+        str(WHISPER_BIN),
+        "-m", str(WHISPER_MODEL),
+        "-f", str(src),
+        "-l", lang,
+        "-otxt",
+        "--print-progress",
+        "-of", str(src.parent / src.stem),
+        "--no-speech-thold", "0.3",   # lower = less likely to drop quiet speech as "non-speech"
+        "--entropy-thold", "2.4",      # skip hallucinations (repeated text)
+        "--max-context", "0",          # don't carry text between windows -> loop can't self-sustain
+        "--suppress-nst",              # suppress non-speech tokens
+    ]
+    if timestamps:
+        cmd.append("-osrt")
+    subprocess.run(cmd, check=True, stderr=None if verbose else subprocess.DEVNULL)
+
+
+def check_deps() -> bool:
+    ok = True
+    if not shutil.which("ffmpeg"):
+        print("error: ffmpeg not found (brew install ffmpeg)", file=sys.stderr)
+        ok = False
+    if not WHISPER_BIN.exists():
+        print("error: whisper.cpp not built — run: make transcribe", file=sys.stderr)
+        ok = False
+    elif not WHISPER_MODEL.exists():
+        print("error: model not found — run: make transcribe", file=sys.stderr)
+        ok = False
+    return ok
+
+
+def process(src: Path, out_name: str, out_dir: Path, lang: str, timestamps: bool, verbose: bool) -> None:
+    voice = out_dir / out_name
+    print(f"  postproc:    {src.name} → processed/{out_name}")
+    run_postproc(src, voice, verbose)
+    print(f"  transcribe:  {out_name} [lang={lang}]")
+    run_whisper(voice, lang, timestamps, verbose)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Postproc + transcription of audio recordings.")
+    parser.add_argument("path", nargs="?",
+                        help="sic directory or .wav file (default — latest in ~/Documents/sic)")
+    parser.add_argument("--lang", default="ru", metavar="LANG",
+                        help="language: ru, en, auto (default ru)")
+    parser.add_argument("--timestamps", action="store_true",
+                        help="generate .srt")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    if not check_deps():
+        return 1
+
+    timestamps = args.timestamps
+
+    if args.path:
+        p = Path(args.path).expanduser().resolve()
+        if not p.exists():
+            print(f"error: {p} does not exist", file=sys.stderr)
+            return 1
+        if p.is_file():
+            out_dir = p.parent / "processed"
+            out_dir.mkdir(exist_ok=True)
+            process(p, "voice.wav", out_dir, args.lang, timestamps, args.verbose)
+            print(f"done → {out_dir}")
+            return 0
+        rec_dir = p
+    else:
+        rec_dir = latest_recording(DEFAULT_BASE)
+        if rec_dir is None:
+            print(f"error: no recordings in {DEFAULT_BASE}", file=sys.stderr)
+            return 1
+        print(f"using: {rec_dir.name}")
+
+    sources = find_sources(rec_dir)
+    if not sources:
+        print(f"error: no mixed.wav or mic*.wav in {rec_dir}", file=sys.stderr)
+        return 1
+
+    out_dir = rec_dir / "processed"
+    out_dir.mkdir(exist_ok=True)
+
+    for src, out_name in sources:
+        process(src, out_name, out_dir, args.lang, timestamps, args.verbose)
+
+    print(f"done → {out_dir}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

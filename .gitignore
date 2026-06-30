@@ -1,0 +1,22 @@
+# Swift / SPM
+.build/
+.swiftpm/
+
+# Xcode
+xcuserdata/
+DerivedData/
+*.xcworkspace
+
+# macOS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# whisper.cpp clone (installed via transcribe/setup.sh)
+transcribe/whisper.cpp/
+
+# Claude Code
+.claude/

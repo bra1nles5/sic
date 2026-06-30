@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Short summary of a transcript via ollama.
+
+Usage:
+  summarize                       # latest recording from ~/Documents/sic/
+  summarize <dir>                 # sic recording directory
+  summarize <file.txt>            # specific txt file
+  summarize --model mistral       # a different ollama model (default qwen2.5:7b)
+  summarize -v                    # verbose
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+DEFAULT_BASE = Path.home() / "Documents" / "sic"
+DEFAULT_MODEL = "qwen2.5:7b"
+
+
+def latest_recording(base: Path) -> Path | None:
+    if not base.is_dir():
+        return None
+    dirs = [d for d in base.iterdir() if d.is_dir()]
+    return max(dirs, key=lambda d: d.stat().st_mtime) if dirs else None
+
+
+def find_transcript(rec_dir: Path) -> Path | None:
+    for name in ("voice.txt", "voice_0.txt"):
+        p = rec_dir / "processed" / name
+        if p.is_file():
+            return p
+    txts = sorted((rec_dir / "processed").glob("voice*.txt"))
+    return txts[0] if txts else None
+
+
+def run_summary(txt_path: Path, model: str, verbose: bool) -> str:
+    text = txt_path.read_text(encoding="utf-8").strip()
+    if not text:
+        print("error: file is empty", file=sys.stderr)
+        return ""
+    system = (
+        "You are an assistant that produces summaries. "
+        "Write only the summary itself — as coherent prose, in the same language as the source. "
+        "Forbidden: lists, questions, phrases like 'if you have any questions', "
+        "'please clarify', 'let me know', introductory comments about the quality of the text. "
+        "Only the summary, nothing but the summary."
+    )
+    payload = json.dumps({
+        "model": model,
+        "system": system,
+        "prompt": f"Write a summary of the following text:\n\n{text}",
+        "stream": False,
+        "options": {"num_ctx": 8192},
+    }).encode()
+    req = urllib.request.Request(
+        "http://localhost:11434/api/generate",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
+    if verbose:
+        print(f"  model: {model}")
+    try:
+        with urllib.request.urlopen(req, timeout=300) as resp:
+            return json.loads(resp.read())["response"].strip()
+    except urllib.error.URLError:
+        print("error: ollama unavailable — run: ollama serve", file=sys.stderr)
+        return ""
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Summary of a transcript via ollama.")
+    parser.add_argument("path", nargs="?",
+                        help="sic directory, .txt file, or by default the latest recording")
+    parser.add_argument("--model", default=DEFAULT_MODEL, metavar="MODEL",
+                        help=f"ollama model (default {DEFAULT_MODEL})")
+    parser.add_argument("-v", "--verbose", action="store_true")
+    args = parser.parse_args()
+
+    if args.path:
+        p = Path(args.path).expanduser().resolve()
+        if not p.exists():
+            print(f"error: {p} does not exist", file=sys.stderr)
+            return 1
+        if p.is_file():
+            txt = p
+            out_dir = p.parent
+        else:
+            txt = find_transcript(p)
+            if txt is None:
+                print(f"error: no voice*.txt in {p}/processed/", file=sys.stderr)
+                return 1
+            out_dir = txt.parent
+    else:
+        rec_dir = latest_recording(DEFAULT_BASE)
+        if rec_dir is None:
+            print(f"error: no recordings in {DEFAULT_BASE}", file=sys.stderr)
+            return 1
+        print(f"using: {rec_dir.name}")
+        txt = find_transcript(rec_dir)
+        if txt is None:
+            print(f"error: no voice*.txt in {rec_dir}/processed/ — run transcribe first", file=sys.stderr)
+            return 1
+        out_dir = txt.parent
+
+    print(f"  summarize: {txt.name}")
+    result = run_summary(txt, args.model, args.verbose)
+    if not result:
+        return 1
+
+    out = out_dir / "summary.txt"
+    out.write_text(result, encoding="utf-8")
+    print(f"done → {out}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,81 @@
+---
+- name: Setup sound-intercepter tools
+  hosts: localhost
+  connection: local
+  gather_facts: true
+
+  vars:
+    project_dir: "{{ playbook_dir }}"
+    install_dir: /usr/local/bin
+    sic_home: "{{ ansible_env.HOME }}/.sic"
+    ollama_model: qwen2.5:7b
+    pull_ollama_model: true
+
+  tasks:
+    # ── Dependencies ─────────────────────────────────────────────────────────────
+
+    - name: Install homebrew packages
+      community.general.homebrew:
+        name:
+          - ffmpeg
+          - cmake
+          - ollama
+        state: present
+
+    # ── sic ────────────────────────────────────────────────────────────────────
+
+    - name: Build sic
+      command: swift build -c release
+      args:
+        chdir: "{{ project_dir }}/sic"
+        creates: "{{ project_dir }}/sic/.build/release/SoundIntercepter"
+
+    - name: Install sic to {{ install_dir }}
+      become: true
+      copy:
+        src: "{{ project_dir }}/sic/.build/release/SoundIntercepter"
+        dest: "{{ install_dir }}/sic"
+        mode: "0755"
+
+    # ── whisper.cpp + CoreML ───────────────────────────────────────────────────
+
+    - name: Run transcribe setup (clone whisper.cpp, download model, build)
+      command: bash transcribe/setup.sh
+      args:
+        chdir: "{{ project_dir }}"
+        creates: "{{ sic_home }}/whisper-cli"
+
+    - name: Install transcribe command to {{ install_dir }}
+      become: true
+      copy:
+        src: "{{ project_dir }}/transcribe/pipeline"
+        dest: "{{ install_dir }}/transcribe"
+        mode: "0755"
+
+    - name: Install summarize command to {{ install_dir }}
+      become: true
+      copy:
+        src: "{{ project_dir }}/transcribe/summarize"
+        dest: "{{ install_dir }}/summarize"
+        mode: "0755"
+
+    # ── Ollama ─────────────────────────────────────────────────────────────────
+
+    - name: Start ollama service
+      community.general.homebrew_services:
+        name: ollama
+        state: present
+      when: pull_ollama_model | bool
+
+    - name: Wait for ollama to be ready
+      wait_for:
+        host: 127.0.0.1
+        port: 11434
+        timeout: 30
+      when: pull_ollama_model | bool
+
+    - name: Pull ollama model {{ ollama_model }}
+      command: ollama pull {{ ollama_model }}
+      when: pull_ollama_model | bool
+      register: ollama_pull
+      changed_when: "'already up to date' not in ollama_pull.stdout"
